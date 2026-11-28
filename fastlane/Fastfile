@@ -118,6 +118,7 @@ platform :ios do
 
     gym(
       export_method: "app-store",
+      export_options: { testFlightInternalTestingOnly: true },
       scheme: "LoopWorkspace",
       output_name: "Loop.ipa",
       configuration: "Release",
@@ -141,7 +142,7 @@ platform :ios do
     
     upload_to_testflight(
       api_key: api_key,
-      skip_submission: false,
+      skip_submission: true,
       ipa: "Loop.ipa",
       skip_waiting_for_build_processing: true,
     )
