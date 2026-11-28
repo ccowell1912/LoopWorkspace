@@ -31,6 +31,15 @@ jobs:
       # Checks-out the repo
       - name: Checkout Repo
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Check Git access to the private signing repository
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            ls-remote "https://github.com/${GITHUB_REPOSITORY_OWNER}/Match-Secrets.git" >/dev/null
       
       # Patch Fastlane Match to not print tables
       - name: Patch Match Tables
