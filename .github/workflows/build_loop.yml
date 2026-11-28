@@ -1,213 +1,105 @@
 name: 4. Build Loop
-run-name: Build Loop (${{ github.ref_name }})
+run-name: Build Loop (${{ github.event_name }})
 on:
   workflow_dispatch:
+    inputs:
+      validate_only:
+        description: Check upstream source without signing, building, or uploading
+        type: boolean
+        default: false
+  schedule:
+    - cron: "23 17 1 * *" # First of each month; 9:23 a.m. PST / 10:23 a.m. PDT
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loop-cdc-testflight
+  cancel-in-progress: false
 
 env:
-  GH_PAT: ${{ secrets.GH_PAT }}
-  UPSTREAM_REPO: LoopKit/LoopWorkspace
-  UPSTREAM_BRANCH: ${{ github.ref_name }} # branch on upstream repository to sync from (replace with specific branch name if needed)
-  TARGET_BRANCH: ${{ github.ref_name }} # target branch on fork to be kept in sync
   FASTLANE_SKIP_UPDATE_CHECK: true
 
 jobs:
-  # use a single runner for these sequential steps
-  check_status:
+  source:
+    name: Resolve official LoopWorkspace main
+    if: github.repository == 'ccowell1912/LoopWorkspace' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    name: Check status to decide whether to build
-    permissions:
-      contents: write
     outputs:
-      NEW_COMMITS: ${{ steps.sync.outputs.has_new_commits }}
-      IS_SECOND_IN_MONTH: ${{ steps.date-check.outputs.is_second_instance }}
-
-    # Check GH_PAT, sync repository, check day in month
+      upstream_sha: ${{ steps.source.outputs.sha }}
     steps:
-
-      - name: Access
-        id: workflow-permission
+      - name: Resolve the current upstream commit
+        id: source
+        shell: bash
         run: |
-          # Validate Access Token
-          
-          # Ensure that gh exit codes are handled when output is piped.
-          set -o pipefail
-          
-          # Define patterns to validate the access token (GH_PAT) and distinguish between classic and fine-grained tokens.
-          GH_PAT_CLASSIC_PATTERN='^ghp_[a-zA-Z0-9]{36}$'
-          GH_PAT_FINE_GRAINED_PATTERN='^github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}$'
-          
-          # Validate Access Token (GH_PAT)
-          if [ -z "$GH_PAT" ]; then
-            failed=true
-            echo "::error::The GH_PAT secret is unset or empty. Set it and try again."
-          else
-            if [[ $GH_PAT =~ $GH_PAT_CLASSIC_PATTERN ]]; then
-              provides_scopes=true
-              echo "The GH_PAT secret is a structurally valid classic token."
-            elif [[ $GH_PAT =~ $GH_PAT_FINE_GRAINED_PATTERN ]]; then
-              echo "The GH_PAT secret is a structurally valid fine-grained token."
-            else
-              unknown_format=true
-              echo "The GH_PAT secret does not have a known token format."
-            fi
-            
-            # Attempt to capture the x-oauth-scopes scopes of the token.
-            if ! scopes=$(curl -sS -f -I -H "Authorization: token $GH_PAT" https://api.github.com | { grep -i '^x-oauth-scopes:' || true; } | cut -d ' ' -f2- | tr -d '\r'); then
-              failed=true
-              if [ $unknown_format ]; then
-                echo "::error::Unable to connect to GitHub using the GH_PAT secret. Verify that it is set correctly (including the 'ghp_' or 'github_pat_' prefix) and try again."
-              else
-                echo "::error::Unable to connect to GitHub using the GH_PAT secret. Verify that the token exists and has not expired at https://github.com/settings/tokens. If necessary, regenerate or create a new token (and update the secret), then try again."
-              fi
-            elif [[ $scopes =~ workflow ]]; then
-              echo "The GH_PAT secret has repo and workflow permissions."
-              echo "has_permission=true" >> $GITHUB_OUTPUT
-            elif [[ $scopes =~ repo ]]; then
-              echo "The GH_PAT secret has repo (but not workflow) permissions."
-            elif [ $provides_scopes ]; then
-              failed=true
-              if [ -z "$scopes" ]; then
-                echo "The GH_PAT secret is valid and can be used to connect to GitHub, but it does not provide any permission scopes."
-              else
-                echo "The GH_PAT secret is valid and can be used to connect to GitHub, but it only provides the following permission scopes: $scopes"
-              fi
-              echo "::error::The GH_PAT secret is lacking at least the 'repo' permission scope required to access the Match-Secrets repository. Update the token permissions at https://github.com/settings/tokens (to include the 'repo' and 'workflow' scopes) and try again."
-            else
-              echo "The GH_PAT secret is valid and can be used to connect to GitHub, but it does not provide inspectable scopes. Assuming that the 'repo' and 'workflow' permission scopes required to access the Match-Secrets repository and perform automations are present."
-              echo "has_permission=true" >> $GITHUB_OUTPUT
-            fi
-          fi
-          
-          # Exit unsuccessfully if secret validation failed.
-          if [ $failed ]; then
-            exit 2
-          fi
+          set -euo pipefail
+          ref=refs/heads/main
+          result=$(git ls-remote --exit-code https://github.com/LoopKit/LoopWorkspace.git "$ref")
+          read -r sha resolved_ref <<< "$result"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && "$resolved_ref" == "$ref" ]]
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+          printf 'Upstream LoopWorkspace main: `%s`\n' "$sha" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Checkout target repo
-        if: |
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          (vars.SCHEDULED_BUILD != 'false' || vars.SCHEDULED_SYNC != 'false')
-        uses: actions/checkout@v5
-        with:
-          token: ${{ secrets.GH_PAT }}
-
-      # This syncs any target branch to upstream branch of the same name
-      - name: Sync upstream changes
-        if: | # do not run the upstream sync action on the upstream repository
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          vars.SCHEDULED_SYNC != 'false' && github.repository_owner != 'LoopKit'
-        id: sync
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.2
-        with:
-          target_sync_branch: ${{ env.TARGET_BRANCH }}
-          shallow_since: 6 months ago
-          target_repo_token: ${{ secrets.GH_PAT }}
-          upstream_sync_branch: ${{ env.UPSTREAM_BRANCH }}
-          upstream_sync_repo: ${{ env.UPSTREAM_REPO }}
-
-      # Display a sample message based on the sync output var 'has_new_commits'
-      - name: New commits found
-        if: |
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          vars.SCHEDULED_SYNC != 'false' && steps.sync.outputs.has_new_commits == 'true'
-        run: echo "New commits were found to sync."
-
-      - name: No new commits
-        if: |
-          steps.workflow-permission.outputs.has_permission == 'true' &&
-          vars.SCHEDULED_SYNC != 'false' && steps.sync.outputs.has_new_commits == 'false'
-        run: echo "There were no new commits."
-
-      - name: Show value of 'has_new_commits'
-        if: steps.workflow-permission.outputs.has_permission == 'true' && vars.SCHEDULED_SYNC != 'false'
-        run: |
-          echo ${{ steps.sync.outputs.has_new_commits }}
-          echo "NEW_COMMITS=${{ steps.sync.outputs.has_new_commits }}" >> $GITHUB_OUTPUT
-
-      - name: Show scheduled build configuration message
-        if: steps.workflow-permission.outputs.has_permission != 'true'
-        run: |
-          echo "### :calendar: Scheduled Sync and Build Disabled :mobile_phone_off:" >> $GITHUB_STEP_SUMMARY
-          echo "You have not yet configured the scheduled sync and build for Loop's browser build." >> $GITHUB_STEP_SUMMARY
-          echo "Synchronizing your fork of <code>LoopWorkspace</code> with the upstream repository <code>LoopKit/LoopWorkspace</code> will be skipped." >> $GITHUB_STEP_SUMMARY
-          echo "If you want to enable automatic builds and updates for your Loop, please follow the instructions \
-                under the following path <code>LoopWorkspace/fastlane/testflight.md</code>." >> $GITHUB_STEP_SUMMARY
-
-      # Set a logic flag if this is the second instance of this day-of-week in this month
-      - name: Check if this is the second time this day-of-week happens this month
-        id: date-check
-        run: |
-          DAY_OF_MONTH=$(date +%-d)
-          WEEK_OF_MONTH=$(( ($(date +%-d) - 1) / 7 + 1 ))
-          if [[ $WEEK_OF_MONTH -eq 2 ]]; then
-            echo "is_second_instance=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "is_second_instance=false" >> "$GITHUB_OUTPUT"
-          fi
-
-  # When a scheduled run finds nothing new to build, cancel the run so it shows
-  # as "cancelled" instead of "success" — a green check should always mean a
-  # new build was made.
-  cancel_when_no_build:
-    needs: check_status
-    name: Cancel run when there is nothing to build
-    runs-on: ubuntu-26.04
-    permissions:
-      actions: write
-    if: |
-      github.event_name == 'schedule' &&
-        !(vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') &&
-        !(vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true')
-    steps:
-      - name: Cancel the run
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "Repository is up to date and no monthly build is due — cancelling this run so it is not reported as a successful build." >> "$GITHUB_STEP_SUMMARY"
-          gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
-          # Keep the job alive until the cancellation lands, so the run ends as
-          # "cancelled" rather than completing successfully first.
-          sleep 300
-
-  # Checks if Distribution certificate is present and valid, optionally nukes and
-  # creates new certs if the repository variable ENABLE_NUKE_CERTS == 'true'
-  # only run if a build is planned
   check_certs:
-      needs: [check_status]
-      name: Check certificates
-      uses: ./.github/workflows/create_certs.yml
-      secrets: inherit
-      if: |
-        github.event_name == 'workflow_dispatch' ||
-          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-          (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+    name: Check certificates
+    needs: source
+    if: github.event_name == 'schedule' || !inputs.validate_only
+    uses: ./.github/workflows/create_certs.yml
+    secrets: inherit
 
-  # Builds Loop
   build:
     name: Build
-    needs: [check_certs, check_status]
+    needs: [source, check_certs]
+    if: >-
+      !cancelled() && needs.source.result == 'success' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.validate_only) ||
+      needs.check_certs.result == 'success')
     runs-on: xcode-27
-    permissions:
-      contents: write
-    if:
-      | # builds with manual start; if scheduled: once a month or when new commits are found
-      github.event_name == 'workflow_dispatch' ||
-        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+    env:
+      LOOP_SOURCE_WORKSPACE: ${{ github.workspace }}/source
+    defaults:
+      run:
+        working-directory: source
     steps:
-      - name: Select Xcode version
-        run: "sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer"
-
-      - name: Checkout Repo for building
+      - name: Check out this fork's trusted release tooling
         uses: actions/checkout@v5
         with:
-          token: ${{ secrets.GH_PAT }}
-          submodules: recursive
-          ref: ${{ env.TARGET_BRANCH }}
+          path: release-tooling
           persist-credentials: false
+
+      - name: Check out the exact upstream source and its pinned submodules
+        uses: actions/checkout@v5
+        with:
+          repository: LoopKit/LoopWorkspace
+          ref: ${{ needs.source.outputs.upstream_sha }}
+          submodules: recursive
+          path: source
+          persist-credentials: false
+
+      - name: Apply trusted signing and internal-only upload tooling
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ needs.source.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$UPSTREAM_SHA"
+          test -d Loop/Loop.xcodeproj
+          test "$LOOP_SOURCE_WORKSPACE" = "$PWD"
+          test "$(git rev-parse HEAD:Loop)" = "$(git -C Loop rev-parse HEAD)"
+          rm -rf -- fastlane
+          cp -R ../release-tooling/fastlane .
+          rm -f -- Gemfile Gemfile.lock
+          cp ../release-tooling/Gemfile ../release-tooling/Gemfile.lock .
+          grep -Fq 'testFlightInternalTestingOnly: true' fastlane/Fastfile
+          grep -Fq 'skip_submission: true' fastlane/Fastfile
+
+      - name: Select Xcode version
+        if: github.event_name == 'schedule' || !inputs.validate_only
+        run: "sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer"
 
       # Customize Loop: Download and apply patches
       - name: Customize Loop
+        if: github.event_name == 'schedule' || !inputs.validate_only
         run: |
 
           # LoopWorkspace patches
@@ -235,6 +127,7 @@ jobs:
 
       # Patch Fastlane Match to not print tables
       - name: Patch Match Tables
+        if: github.event_name == 'schedule' || !inputs.validate_only
         run: |
           TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
           if [ -f "$TABLE_PRINTER_PATH" ]; then
@@ -246,14 +139,17 @@ jobs:
 
       # Install project dependencies
       - name: Install Project Dependencies
+        if: github.event_name == 'schedule' || !inputs.validate_only
         run: bundle install
 
       # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
       - name: Sync clock
+        if: github.event_name == 'schedule' || !inputs.validate_only
         run: sudo sntp -sS time.windows.com
 
       # Build signed Loop IPA file
       - name: Fastlane Build & Archive
+        if: github.event_name == 'schedule' || !inputs.validate_only
         run: bundle exec fastlane build_loop
         env:
           TEAMID: ${{ secrets.TEAMID }}
@@ -265,11 +161,10 @@ jobs:
 
       # Upload to TestFlight
       - name: Fastlane upload to TestFlight
+        if: github.event_name == 'schedule' || !inputs.validate_only
         run: bundle exec fastlane release
         env:
           TEAMID: ${{ secrets.TEAMID }}
-          GH_PAT: ${{ secrets.GH_PAT }}
           FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
           FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
           FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
