@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: "23 17 1 * *" # First of each month; 9:23 a.m. PST / 10:23 a.m. PDT
+    - cron: "24 17 1 * *" # First of each month; 9:24 a.m. PST / 10:24 a.m. PDT
 
 permissions:
   contents: read
